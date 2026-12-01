@@ -9,7 +9,6 @@ use image::{
 use jxl_oxide::{EnumColourEncoding, JxlImage, Render, RenderingIntent};
 #[cfg(not(target_os = "macos"))]
 use libheif_rs::{ColorSpace as HeifColorSpace, HeifContext, LibHeif, Plane, RgbChroma};
-use std::collections::HashMap;
 use std::convert::TryFrom;
 use std::fs;
 use std::io::{BufReader, Read};
@@ -43,12 +42,18 @@ enum DetectedImageFormat {
 const JXL_CODESTREAM_SIGNATURE: &[u8] = b"\xff\x0a";
 const JXL_CONTAINER_SIGNATURE: &[u8] = b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a";
 
-/// Camera RAW extensions, excluded from decoding but recognized for XMP sidecars.
+/// Camera RAW extensions, excluded from decoding but recognized in sidecar names.
 const RAW_EXTENSIONS: &[&str] = &[
     "3fr", "ari", "arw", "bay", "cap", "cr2", "cr3", "crw", "cs1", "dcr", "dng", "erf", "fff",
     "iiq", "k25", "kdc", "mdc", "mef", "mos", "mrw", "nef", "nrw", "orf", "pef", "ptx", "pxn",
     "raf", "raw", "rwl", "rw2", "rwz", "sr2", "srf", "srw", "x3f",
 ];
+
+pub(crate) fn is_raw_extension(ext: &[u8]) -> bool {
+    RAW_EXTENSIONS
+        .iter()
+        .any(|raw| ext.eq_ignore_ascii_case(raw.as_bytes()))
+}
 
 fn is_heif_brand(brand: &[u8]) -> bool {
     matches!(
@@ -126,12 +131,7 @@ fn detect_supported_image_format(path: &Path) -> Result<DetectedImageFormat> {
     // TIFF-based RAW files share TIFF's magic bytes, but need a dedicated RAW decoder.
     if path
         .extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| {
-            RAW_EXTENSIONS
-                .iter()
-                .any(|raw| ext.eq_ignore_ascii_case(raw))
-        })
+        .is_some_and(|ext| is_raw_extension(ext.as_encoded_bytes()))
     {
         return Err(anyhow!("camera RAW images are not supported"));
     }
@@ -1211,78 +1211,6 @@ pub(crate) fn fallback_thumbnail() -> DynamicImage {
         2,
         image_rs::Rgba([128, 128, 128, 255]),
     ))
-}
-
-/// Scan a directory for raw files that have matching XMP sidecars.
-fn scan_raw_sidecars(dir: &Path) -> HashMap<String, bool> {
-    let mut map = HashMap::new();
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if !path.is_file() {
-                continue;
-            }
-            let ext_raw = match path.extension().and_then(|s| s.to_str()) {
-                Some(ext) => ext,
-                None => continue,
-            };
-            let ext_lower = ext_raw.to_ascii_lowercase();
-            if !RAW_EXTENSIONS.contains(&ext_lower.as_str()) {
-                continue;
-            }
-            let stem = match path.file_stem().and_then(|s| s.to_str()) {
-                Some(stem) => stem,
-                None => continue,
-            };
-            let mut has_xmp = false;
-            // Typical variants: foo.RAF.xmp, foo.raf.xmp, foo.xmp
-            let base_xmp = path.with_extension("xmp");
-            let candidates = [
-                path.with_extension(format!("{}.xmp", ext_raw)),
-                path.with_extension(format!("{}.xmp", ext_lower)),
-                base_xmp.clone(),
-                path.parent()
-                    .map(|parent| parent.join(format!("{}.xmp", stem)))
-                    .unwrap_or_else(|| base_xmp.clone()),
-            ];
-            for candidate in candidates.iter() {
-                if candidate.exists() {
-                    has_xmp = true;
-                    break;
-                }
-            }
-            let key = stem.to_string();
-            map.entry(key)
-                .and_modify(|flag| *flag |= has_xmp)
-                .or_insert(has_xmp);
-        }
-    }
-    map
-}
-
-/// Determine which images have corresponding raw files with XMP sidecars.
-pub(crate) fn detect_thumb_sidecars(image_paths: &[PathBuf]) -> Vec<bool> {
-    let mut dir_cache: HashMap<PathBuf, HashMap<String, bool>> = HashMap::new();
-    let mut flags = Vec::with_capacity(image_paths.len());
-    for path in image_paths {
-        let stem = match path.file_stem().and_then(|s| s.to_str()) {
-            Some(stem) => stem.to_string(),
-            None => {
-                flags.push(false);
-                continue;
-            }
-        };
-        let parent = path
-            .parent()
-            .map(|p| p.to_path_buf())
-            .unwrap_or_else(|| PathBuf::from("."));
-        let entry = dir_cache
-            .entry(parent.clone())
-            .or_insert_with(|| scan_raw_sidecars(&parent));
-        let flag = entry.get(&stem).copied().unwrap_or(false);
-        flags.push(flag);
-    }
-    flags
 }
 
 #[cfg(test)]

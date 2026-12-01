@@ -1,6 +1,7 @@
 use crate::image_io;
+use crate::sidecars::{self, BadgeChange, SidecarBadge};
 use crate::source::SourceVersion;
-use crossbeam_channel::{bounded, Receiver, TryRecvError};
+use crossbeam_channel::{bounded, Receiver, Sender, TryRecvError};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -16,26 +17,28 @@ pub struct DiscoveredImage {
 
 pub enum LibraryUpdate {
     Images(Vec<DiscoveredImage>),
-    Sidecars(Vec<bool>),
+    Sidecars(Vec<BadgeChange>),
     Finished,
 }
 
-pub enum LibraryState {
-    Discovering {
-        updates: Receiver<LibraryUpdate>,
-        paths: SharedImagePaths,
-    },
-    Ready,
+pub struct LibraryState {
+    updates: Receiver<LibraryUpdate>,
+    // Published as image batches arrive, released when discovery finishes.
+    discovering: Option<SharedImagePaths>,
+    // Disconnecting wakes the idle sidecar worker when the window closes.
+    _watch_lifetime: Sender<()>,
 }
 
 impl LibraryState {
     pub fn start(
         inputs: Vec<PathBuf>,
         clear_cache: Option<PathBuf>,
+        badges: Vec<SidecarBadge>,
         wake: impl Fn() + Send + 'static,
     ) -> (Self, SharedImagePaths) {
         // Bound pending batches so discovering a large library cannot outrun the UI.
         let (tx, updates) = bounded(4);
+        let (watch_lifetime, stop) = bounded(0);
         let paths = Arc::new(RwLock::new(Vec::new()));
         thread::spawn(move || {
             if let Some(cache) = clear_cache {
@@ -48,42 +51,49 @@ impl LibraryState {
                     }
                 }
             }
-            discover_images(&inputs, |update| {
+            let emit = |update| {
                 if tx.send(update).is_err() {
                     return false;
                 }
                 wake();
                 true
-            });
+            };
+            if let Some(images) = discover_images(&inputs, emit) {
+                sidecars::watch(&images, &badges, stop, |changes| {
+                    // A large initial scan must still let the event loop yield between batches.
+                    changes
+                        .chunks(512)
+                        .all(|batch| emit(LibraryUpdate::Sidecars(batch.to_vec())))
+                });
+            }
         });
         (
-            Self::Discovering {
+            Self {
                 updates,
-                paths: Arc::clone(&paths),
+                discovering: Some(Arc::clone(&paths)),
+                _watch_lifetime: watch_lifetime,
             },
             paths,
         )
     }
 
     pub fn is_loading(&self) -> bool {
-        matches!(self, Self::Discovering { .. })
+        self.discovering.is_some()
     }
 
     pub fn try_recv(&mut self) -> Option<LibraryUpdate> {
-        let Self::Discovering { updates, paths } = self else {
-            return None;
-        };
-        match updates.try_recv() {
+        match self.updates.try_recv() {
             Ok(LibraryUpdate::Images(images)) => {
-                paths
+                self.discovering
+                    .as_ref()
+                    .expect("images arrive during discovery")
                     .write()
                     .unwrap()
                     .extend(images.iter().map(|image| image.path.clone()));
                 Some(LibraryUpdate::Images(images))
             }
             Ok(LibraryUpdate::Finished) | Err(TryRecvError::Disconnected) => {
-                *self = Self::Ready;
-                Some(LibraryUpdate::Finished)
+                self.discovering.take().map(|_| LibraryUpdate::Finished)
             }
             Ok(update) => Some(update),
             Err(TryRecvError::Empty) => None,
@@ -132,7 +142,10 @@ fn collect_candidates(inputs: &[PathBuf]) -> Vec<PathBuf> {
     paths
 }
 
-fn discover_images(inputs: &[PathBuf], mut emit: impl FnMut(LibraryUpdate) -> bool) {
+fn discover_images(
+    inputs: &[PathBuf],
+    mut emit: impl FnMut(LibraryUpdate) -> bool,
+) -> Option<Vec<PathBuf>> {
     let mut batch = Vec::new();
     let mut image_paths = Vec::new();
     let mut last_batch = Instant::now();
@@ -150,21 +163,15 @@ fn discover_images(inputs: &[PathBuf], mut emit: impl FnMut(LibraryUpdate) -> bo
             || last_batch.elapsed() >= Duration::from_millis(16)
         {
             if !emit(LibraryUpdate::Images(std::mem::take(&mut batch))) {
-                return;
+                return None;
             }
             last_batch = Instant::now();
         }
     }
     if !batch.is_empty() && !emit(LibraryUpdate::Images(batch)) {
-        return;
+        return None;
     }
-    // Sidecars are optional decorations; they must not delay the first thumbnails.
-    if !emit(LibraryUpdate::Sidecars(image_io::detect_thumb_sidecars(
-        &image_paths,
-    ))) {
-        return;
-    }
-    emit(LibraryUpdate::Finished);
+    emit(LibraryUpdate::Finished).then_some(image_paths)
 }
 
 #[cfg(test)]
@@ -222,7 +229,7 @@ mod tests {
                     // making the first batch available to the thumbnail workers.
                     fs::write(&later, b"not an image").unwrap();
                 }
-                LibraryUpdate::Sidecars(flags) => assert_eq!(flags, vec![false]),
+                LibraryUpdate::Sidecars(_) => unreachable!(),
                 LibraryUpdate::Finished => finished = true,
             }
             true
@@ -232,7 +239,7 @@ mod tests {
     }
 
     #[test]
-    fn discovery_preserves_content_detection_sorting_and_sidecars() {
+    fn discovery_preserves_content_detection_and_sorting() {
         let directory = TestDirectory::new();
         let first = directory.0.join("a.unknown");
         let second = directory.0.join("b.jpg");
@@ -246,19 +253,83 @@ mod tests {
         image(&child.join("nested.png"));
 
         let mut discovered = Vec::new();
-        let mut flags = Vec::new();
         discover_images(&[directory.0.clone()], |update| {
             match update {
                 LibraryUpdate::Images(images) => {
                     discovered.extend(images.into_iter().map(|image| image.path));
                 }
-                LibraryUpdate::Sidecars(sidecars) => flags = sidecars,
+                LibraryUpdate::Sidecars(_) => unreachable!(),
                 LibraryUpdate::Finished => {}
             }
             true
         });
         assert_eq!(discovered, vec![first, second]);
-        assert_eq!(flags, vec![true, false]);
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos", windows))]
+    #[test]
+    fn badges_follow_sibling_creates_renames_and_removals_after_discovery() {
+        let directory = TestDirectory::new();
+        let first = directory.0.join("photo.01.jpg");
+        let second = directory.0.join("photo.02.png");
+        image(&first);
+        image(&second);
+        let raw_xmp = directory.0.join("photo.01.RAF.xmp");
+        let plain_xmp = directory.0.join("photo.01.xmp");
+        fs::write(&raw_xmp, b"").unwrap();
+
+        fs::create_dir(directory.0.join("photo.02.dng")).unwrap();
+        let config: toml::Value = r##"
+            sidecar_badges = [
+                { suffix = ".dng", color = "#777777" },
+                { suffix = ".rawpuppy.xmp", color = "#00ff00" },
+                { suffix = ".xmp", color = "#ff0000" },
+                { suffix = ".jpg", color = "#0000ff" },
+            ]
+        "##
+        .parse()
+        .unwrap();
+        let (tx, rx) = channel();
+        let (mut library, _) = LibraryState::start(
+            vec![first, second],
+            None,
+            SidecarBadge::from_config(config.get("sidecar_badges")),
+            move || {
+                let _ = tx.send(());
+            },
+        );
+        let mut badges = vec![Vec::new(); 2];
+        let mut expect = |first: &[usize], second: &[usize]| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                while let Some(update) = library.try_recv() {
+                    if let LibraryUpdate::Sidecars(changes) = update {
+                        assert!(!library.is_loading());
+                        for change in changes {
+                            change.apply(&mut badges);
+                        }
+                    }
+                }
+                if badges[0] == first && badges[1] == second {
+                    break;
+                }
+                rx.recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                    .unwrap_or_else(|e| {
+                        panic!("waiting for badges {first:?}, {second:?}, got {badges:?}: {e}")
+                    });
+            }
+        };
+        expect(&[2], &[]);
+        let compound = directory.0.join("photo.01.jpg.rawpuppy.XMP");
+        fs::write(&compound, b"").unwrap();
+        fs::write(&plain_xmp, b"").unwrap();
+        fs::write(directory.0.join("photo.01.DNG"), b"").unwrap();
+        expect(&[0, 1, 2], &[]);
+        fs::remove_file(raw_xmp).unwrap();
+        fs::rename(compound, directory.0.join("photo.02.rawpuppy.xmp")).unwrap();
+        expect(&[0, 2], &[1]);
+        fs::remove_file(plain_xmp).unwrap();
+        expect(&[0], &[1]);
     }
 
     #[test]
@@ -270,10 +341,14 @@ mod tests {
         fs::create_dir(&cache).unwrap();
         fs::write(cache.join("stale"), b"cached").unwrap();
         let (wake_tx, wake_rx) = channel();
-        let (mut state, worker_paths) =
-            LibraryState::start(vec![directory.0.clone()], Some(cache.clone()), move || {
+        let (mut state, worker_paths) = LibraryState::start(
+            vec![directory.0.clone()],
+            Some(cache.clone()),
+            vec![],
+            move || {
                 let _ = wake_tx.send(());
-            });
+            },
+        );
         let mut discovered = Vec::new();
         while state.is_loading() {
             wake_rx.recv_timeout(Duration::from_secs(5)).unwrap();

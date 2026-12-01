@@ -3,6 +3,7 @@ use crate::geometry::{Rect, Vec2};
 use crate::input::Key;
 use crate::library::LibraryState;
 use crate::renderer::GpuTexture;
+use crate::sidecars::SidecarBadge;
 use crate::source::{SourceOutcome, SourceRequest, SourceVersion};
 use crate::thumbnails::{EncodedThumbnail, ThumbnailDecoder, ThumbnailStore};
 use crossbeam_channel::{Receiver as CbReceiver, Sender as CbSender};
@@ -243,15 +244,6 @@ pub fn parse_bindings(s: &str) -> Vec<KeyBinding> {
     bindings
 }
 
-pub fn parse_ui_font_path(s: &str) -> Option<PathBuf> {
-    let value = toml::from_str::<TomlValue>(s).ok()?;
-    let table = value.as_table()?;
-    table
-        .get("ui_font_path")
-        .and_then(TomlValue::as_str)
-        .map(PathBuf::from)
-}
-
 pub type FullImageTile = (u32, u32, u32, u32, TilePixelFormat, Vec<u8>);
 
 #[derive(Debug)]
@@ -468,7 +460,8 @@ pub struct Model {
     pub thumb_visible: HashMap<usize, ThumbnailTexture>,
     pub thumb_data: ThumbnailStore,
     pub thumbnail_decoder: ThumbnailDecoder,
-    pub thumb_has_xmp: Vec<bool>,
+    pub sidecar_badges: Vec<SidecarBadge>,
+    pub thumb_badges: Vec<Vec<usize>>,
     pub thumb_rx: Receiver<ThumbnailUpdate>,
     pub thumb_queue: ThumbRequestQueue,
     pub file_versions: Vec<Option<SourceVersion>>,

@@ -46,6 +46,7 @@ tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-
 num_cpus = "1.17"
 portable-pty = "0.9.0"
 vt100 = "0.16.2"
+notify = "9.0.0"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 libheif-rs = { version = "2.7.0", default-features = false, features = ["v1_17"] }

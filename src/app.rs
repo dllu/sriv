@@ -27,12 +27,13 @@ use crate::image_io;
 use crate::input::Key;
 use crate::library::{LibraryState, LibraryUpdate};
 use crate::renderer::Renderer;
+use crate::sidecars::SidecarBadge;
 use crate::source::{SourceOutcome, SourceRequest, SourceVersion};
 use crate::state::{
-    parse_bindings, parse_ui_font_path, CommandEvent, EmbeddingState, FileReload, FullImageCache,
-    FullImageMessage, ImageRequest, ImageStates, Mode, Model, SearchPhase, SearchState,
-    SelectionPreload, TerminalState, ThumbRequestQueue, ThumbnailData, ThumbnailTexture,
-    ThumbnailUpdate, Tile, TiledFrame, TiledTexture,
+    parse_bindings, CommandEvent, EmbeddingState, FileReload, FullImageCache, FullImageMessage,
+    ImageRequest, ImageStates, Mode, Model, SearchPhase, SearchState, SelectionPreload,
+    TerminalState, ThumbRequestQueue, ThumbnailData, ThumbnailTexture, ThumbnailUpdate, Tile,
+    TiledFrame, TiledTexture,
 };
 use crate::thumbnails::{DecodeOutcome, ThumbnailDecoder, ThumbnailStore, THUMBNAIL_SIZE};
 use crate::ui;
@@ -291,11 +292,42 @@ fn model(app: &App, output_color_space: OutputColorSpace) -> Model {
         })
         .unwrap_or_else(|| PathBuf::from("."));
     let cache_base = cache_home.join("sriv");
+    // Load user configuration files.
+    let config_home = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    let config_dir = config_home.join("sriv");
+    let bindings_path = config_dir.join("bindings.toml");
+    let key_bindings = if let Ok(contents) = fs::read_to_string(&bindings_path) {
+        parse_bindings(&contents)
+    } else {
+        Vec::new()
+    };
+    let app_config_path = config_dir.join("config.toml");
+    let config = fs::read_to_string(&app_config_path)
+        .ok()
+        .and_then(|contents| {
+            contents
+                .parse::<toml::Value>()
+                .inspect_err(|error| {
+                    eprintln!("Failed to parse {}: {error}", app_config_path.display());
+                })
+                .ok()
+        });
+    let ui_font_path = config
+        .as_ref()
+        .and_then(|v| v.get("ui_font_path"))
+        .and_then(toml::Value::as_str)
+        .map(PathBuf::from);
+    let sidecar_badges =
+        SidecarBadge::from_config(config.as_ref().and_then(|v| v.get("sidecar_badges")));
     let worker_proxy = app.create_proxy();
     let discovery_proxy = worker_proxy.clone();
     let (library, shared_paths) = LibraryState::start(
         args.into_iter().map(PathBuf::from).collect(),
         regen_cache.then(|| cache_base.clone()),
+        sidecar_badges.clone(),
         move || discovery_proxy.wakeup(),
     );
     let cache_dir = (!private).then_some(cache_base);
@@ -384,22 +416,6 @@ fn model(app: &App, output_color_space: OutputColorSpace) -> Model {
     let full_images = FullImageCache::new(FULL_CACHE_CAPACITY, FULL_PENDING_RETRY);
     // Get initial window rect for resize tracking
     let initial_rect = app.rect;
-    // Load user configuration files.
-    let config_home = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
-        .unwrap_or_else(|| PathBuf::from("."));
-    let config_dir = config_home.join("sriv");
-    let bindings_path = config_dir.join("bindings.toml");
-    let key_bindings = if let Ok(contents) = fs::read_to_string(&bindings_path) {
-        parse_bindings(&contents)
-    } else {
-        Vec::new()
-    };
-    let app_config_path = config_dir.join("config.toml");
-    let ui_font_path = fs::read_to_string(&app_config_path)
-        .ok()
-        .and_then(|contents| parse_ui_font_path(&contents));
     // Channel for receiving command terminal updates from custom commands
     let (command_tx, command_rx) = channel::<CommandEvent>();
     Model {
@@ -410,7 +426,8 @@ fn model(app: &App, output_color_space: OutputColorSpace) -> Model {
         thumb_data: ThumbnailStore::new(),
         thumbnail_decoder: ThumbnailDecoder::new(worker_proxy.clone())
             .unwrap_or_else(|error| panic!("failed to start thumbnail decoder: {error}")),
-        thumb_has_xmp: Vec::new(),
+        sidecar_badges,
+        thumb_badges: Vec::new(),
         thumb_rx,
         thumb_queue: thumb_queue.clone(),
         file_versions: Vec::new(),
@@ -1550,7 +1567,7 @@ fn receive_library_updates(app: &App, model: &mut Model) -> bool {
                 for image in images {
                     model.image_paths.push(image.path);
                     model.file_versions.push(image.version);
-                    model.thumb_has_xmp.push(false);
+                    model.thumb_badges.push(Vec::new());
                 }
                 let mut requests = Vec::new();
                 for index in start..model.image_paths.len() {
@@ -1566,7 +1583,11 @@ fn receive_library_updates(app: &App, model: &mut Model) -> bool {
                         SelectionPreload::after(Instant::now(), SELECTION_PRELOAD_DELAY);
                 }
             }
-            LibraryUpdate::Sidecars(flags) => model.thumb_has_xmp = flags,
+            LibraryUpdate::Sidecars(changes) => {
+                for change in changes {
+                    change.apply(&mut model.thumb_badges);
+                }
+            }
             LibraryUpdate::Finished => {
                 if model.image_paths.is_empty() {
                     eprintln!("No image files found in arguments.");

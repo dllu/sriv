@@ -7,6 +7,7 @@ mod image_io;
 mod input;
 mod library;
 mod renderer;
+mod sidecars;
 mod source;
 mod state;
 mod thumbnails;

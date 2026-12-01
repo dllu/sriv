@@ -558,6 +558,57 @@ fn draw_terminal_panel(draw: &mut Scene<'_>, model: &Model, rect: Rect) {
         .left_justify();
 }
 
+fn draw_sidecar_badges(
+    draw: &mut Scene,
+    model: &Model,
+    index: usize,
+    bounds: Rect,
+    cell_size: f32,
+) {
+    let margin = 6.0;
+    let height = 20.0;
+    let gap = 3.0;
+    // Anchor to the image but let badges on narrow or tiny images use the cell padding.
+    let right = bounds.right() - margin;
+    let left = bounds.x() - cell_size / 2.0 + margin;
+    let bottom = bounds.y() - cell_size / 2.0 + margin;
+    let max_width = right - left;
+    if max_width <= 0.0 {
+        return;
+    }
+    let mut x = right;
+    let mut top = bounds.top() - margin;
+    for &id in &model.thumb_badges[index] {
+        let badge = &model.sidecar_badges[id];
+        let width = (badge.label.chars().count() as f32 * 9.0 + 12.0).min(max_width);
+        if x < right && x - width < left {
+            x = right;
+            top -= height + gap;
+        }
+        if top - height < bottom {
+            break;
+        }
+        let cx = x - width / 2.0;
+        let cy = top - height / 2.0;
+        let [r, g, b, _] = badge.color;
+        let ink = if 0.299 * r + 0.587 * g + 0.114 * b > 0.55 {
+            srgba(0.0, 0.0, 0.0, 1.0)
+        } else {
+            WHITE
+        };
+        draw.rect()
+            .x_y(cx, cy)
+            .w_h(width, height)
+            .color(badge.color);
+        draw.text(&badge.label)
+            .font_size(12)
+            .w_h(width, height)
+            .x_y(cx, cy - 1.0)
+            .color(ink);
+        x -= width + gap;
+    }
+}
+
 fn prepare_current_full_textures(renderer: &Renderer, model: &mut Model) {
     let Some(tiled) = model.full_images.get_mut(&model.current) else {
         return;
@@ -639,22 +690,13 @@ pub(crate) fn render(app: &App, model: &mut Model, renderer: &mut Renderer) -> R
                                 .x_y(center.x, center.y)
                                 .w_h(w, h);
 
-                            if model.thumb_has_xmp.get(i).copied().unwrap_or(false) {
-                                let icon_w = 40.0;
-                                let icon_h = 20.0;
-                                let margin = 6.0;
-                                let icon_center_x = center.x + w / 2.0 - icon_w / 2.0 - margin;
-                                let icon_center_y = center.y + h / 2.0 - icon_h / 2.0 - margin;
-                                draw.rect()
-                                    .x_y(icon_center_x, icon_center_y)
-                                    .w_h(icon_w, icon_h)
-                                    .color(srgba(1.0, 0.0, 0.0, 0.85));
-                                draw.text("XMP")
-                                    .font_size(12)
-                                    .w_h(icon_w, icon_h)
-                                    .x_y(icon_center_x, icon_center_y - 1.0)
-                                    .color(WHITE);
-                            }
+                            draw_sidecar_badges(
+                                &mut draw,
+                                model,
+                                i,
+                                bounds,
+                                model.thumb_size as f32 / app.scale_factor() as f32,
+                            );
                             if i == model.current {
                                 draw.rect()
                                     .x_y(center.x, center.y)

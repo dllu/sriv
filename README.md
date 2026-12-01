@@ -81,7 +81,7 @@ the graphics driver and does not change your desktop session. Ordinary
 ## usage
 
 Camera RAW files (ARW, CR2, DNG, etc.) are skipped. View their JPEG previews
-instead. RAW files are still checked for XMP sidecars to show the thumbnail badge.
+instead. Thumbnail badges can show which previews have a RAW file or a sidecar alongside them.
 
 In single-image mode, press `=` for one image pixel per physical screen pixel,
 or `w` to fit the image to the window. The zoom indicator uses this physical
@@ -148,9 +148,31 @@ you can also put general UI settings in `~/.config/sriv/config.toml`.
 ```toml
 # optional: path to a .ttf or .otf font to use for all UI text
 ui_font_path = "/usr/share/fonts/noto/NotoSansMono-Regular.ttf"
+
+sidecar_badges = [
+    { suffix = ".xmp",          color = "#ff0000" },
+    { suffix = ".rawpuppy.xmp", color = "#8250df" },
+    { suffix = ".dng",          color = "#238636" },
+]
 ```
 
 if `ui_font_path` is unset or fails to load, sriv falls back to the system sans-serif font.
+
+Each entry gives a filename suffix and an RGB background color. For `photo.jpg`,
+`photo.rawpuppy.xmp` adds a RAWPUPPY.XMP badge and `photo.DNG` adds a DNG badge.
+A suffix can also follow the full image name (`photo.jpg.xmp`) or a camera RAW
+extension (`photo.RAF.xmp`). Matching is local to the image's directory. Stems
+match exactly and suffixes ignore ASCII case. Each matching rule shows one
+badge, starting at the upper right in configuration order. Omitting
+`sidecar_badges` gives the default red XMP badge. Set `sidecar_badges = []`
+to disable badges and their watcher.
+
+After image discovery, sriv scans each image directory once for badges. Native
+filesystem notifications update badges when matching files appear, move, or
+disappear. The worker batches bursts of changes and checks only affected paths
+during normal operation. Badge detection adds no periodic disk access. The
+image-reload feature separately polls source image metadata. On filesystems
+without change notifications, reopen the library to refresh badges.
 
 # design
 
@@ -159,8 +181,9 @@ The goal is to have a super fast, responsive image viewer that can handle tens o
 The window opens before the library is scanned. A background worker lists and sorts
 candidate paths, checks their contents, and streams small batches to the thumbnail
 queue. Thumbnails appear while discovery continues; the image count shows when the
-scan is still in progress. Modification times arrive with each batch, and XMP
-sidecars are scanned afterward. Slow source-file reads never block the first frame.
+scan is still in progress. Modification times arrive with each batch. A background
+worker scans for configured sidecars after discovery and delivers subsequent badge
+changes. Slow source-file reads never block the first frame.
 
 * there's a global queue of pending thumbnails, that gets sorted based on distance from viewport every time you scroll.
 * *thumb workers*: load cached PNG bytes, or decode the original image once to generate a 512-pixel thumbnail. Send the compressed PNG and any cached embedding to the event loop. If an embedding is missing, send a shared reference to the same compressed bytes to the inference queue. Queued inference never retains a second library of raw pixels.
@@ -183,7 +206,7 @@ workers send versioned results and never mutate it directly.
 | Lifecycle | States and transitions | Owner and invariant |
 | --- | --- | --- |
 | Application | Uninitialized → running → exiting; startup failure → exit | [`SrivApplication`](src/app.rs). Repeated resume events do not create another window or model. |
-| Library discovery | `Discovering` → batches of images and sidecars → `Ready` | [`LibraryState`](src/library.rs). Directory enumeration, content detection, initial modification times, cache clearing, and sidecar scans run off the event loop. Append stable indices and publish worker paths before queueing each batch; bound pending batches and yield to input and drawing. |
+| Library discovery | Discovering → batches of images → ready for live sidecar updates | [`LibraryState`](src/library.rs). Directory enumeration, content detection, initial modification times, cache clearing, and sidecar scans run off the event loop. Append stable indices and publish worker paths before queueing each batch; bound pending batches and yield to input and drawing. |
 | Worker wakeups | Idle → wake queued → drain channels → idle | [`AppProxy`](src/app.rs). Clear the wake flag before draining so work arriving during the drain can schedule another wake. |
 | Event scheduling | Waiting → deadline reached or worker/input event → update → waiting | [`ApplicationState`](src/app.rs). Wait for the earliest file poll, selection preload, load retry, or animation frame. Input redraws are coalesced. |
 | Physical keys | Released → pressed while focused → repeating → released; held across focus → ignored until release | [`Keys`](src/app.rs). Losing focus resets modifiers; synthetic presses and unfocused repeats cannot trigger shortcuts. |
